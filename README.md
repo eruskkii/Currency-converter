@@ -1,0 +1,1 @@
+A simple web page that collects articles with lots of amounts in currency and converts to another. Specifically built for African financial and business journalists whose stories have a lot of exchange rate drama.
