@@ -12,14 +12,15 @@ const formStatus = document.querySelector("#form-status");
 const referenceDate = document.querySelector("#reference-date");
 
 const amountPattern = String.raw`(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?`;
+const scalePattern = String.raw`(?:thousand|million|billion|trillion|bn|tn|k|m|b)`;
 
 function createCurrencyPattern() {
   return new RegExp(
     String.raw`(?<![\w])(?:` +
-      String.raw`(?:\u20A6\s*|NGN\s+)(${amountPattern})|` +
-      String.raw`(${amountPattern})\s*(?:naira|NGN)\b|` +
-      String.raw`(?:\$\s*|USD\s+)(${amountPattern})|` +
-      String.raw`(${amountPattern})\s*(?:US\s*dollars?|dollars?|USD)\b` +
+      String.raw`(?:\u20A6\s*|NGN\s*|N\s*)(${amountPattern})(?:\s*(${scalePattern}))?\b(?![\d.,])|` +
+      String.raw`(${amountPattern})\s*(${scalePattern})?\s*(?:naira|NGN)\b|` +
+      String.raw`(?:\$\s*|USD\s*)(${amountPattern})(?:\s*(${scalePattern}))?\b(?![\d.,])|` +
+      String.raw`(${amountPattern})\s*(${scalePattern})?\s*(?:US\s*dollars?|dollars?|USD)\b` +
       String.raw`)`,
     "gi",
   );
@@ -46,24 +47,128 @@ function parseAmount(value) {
   return Number(value.replaceAll(",", ""));
 }
 
-function formatCurrency(amount, currency) {
-  return new Intl.NumberFormat("en-NG", {
-    style: "currency",
-    currency,
+function getScaleMultiplier(scale = "") {
+  const multipliers = {
+    k: 1_000,
+    thousand: 1_000,
+    m: 1_000_000,
+    million: 1_000_000,
+    bn: 1_000_000_000,
+    b: 1_000_000_000,
+    billion: 1_000_000_000,
+    tn: 1_000_000_000_000,
+    trillion: 1_000_000_000_000,
+  };
+
+  return multipliers[scale.toLowerCase()] || 1;
+}
+
+function formatNumber(amount) {
+  return new Intl.NumberFormat("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(amount);
 }
 
+function formatScaledNumber(amount) {
+  const scales = [
+    { value: 1_000_000_000_000, label: "trillion" },
+    { value: 1_000_000_000, label: "billion" },
+    { value: 1_000_000, label: "million" },
+    { value: 1_000, label: "thousand" },
+  ];
+  const scale = scales.find((item) => Math.abs(amount) >= item.value);
+
+  if (!scale) return formatNumber(amount);
+  return `${formatNumber(amount / scale.value)} ${scale.label}`;
+}
+
+function detectCurrencyStyle(originalText) {
+  const text = originalText.trim();
+
+  if (/^(?:NGN|USD)(?=\s*\d)/i.test(text)) return "code";
+  if (/^(?:\u20A6|N(?=\s*\d)|\$)/i.test(text)) return "symbol";
+  return "words";
+}
+
+function formatConvertedAmount(amount, currency, style, sourceScale) {
+  const number = sourceScale ? formatScaledNumber(amount) : formatNumber(amount);
+
+  if (style === "code") return `${currency} ${number}`;
+  if (style === "words") {
+    return `${number} ${currency === "USD" ? "US dollars" : "naira"}`;
+  }
+
+  return `${currency === "USD" ? "$" : "\u20A6"}${number}`;
+}
+
 function getMatchDetails(match) {
-  const [, prefixedNgn, suffixedNgn, prefixedUsd, suffixedUsd] = match;
+  const [
+    ,
+    prefixedNgn,
+    prefixedNgnScale,
+    suffixedNgn,
+    suffixedNgnScale,
+    prefixedUsd,
+    prefixedUsdScale,
+    suffixedUsd,
+    suffixedUsdScale,
+  ] = match;
   const amountText =
     prefixedNgn ?? suffixedNgn ?? prefixedUsd ?? suffixedUsd;
+  const scale =
+    prefixedNgnScale ??
+    suffixedNgnScale ??
+    prefixedUsdScale ??
+    suffixedUsdScale ??
+    "";
 
   return {
-    amount: parseAmount(amountText),
+    amount: parseAmount(amountText) * getScaleMultiplier(scale),
     currency: prefixedNgn || suffixedNgn ? "NGN" : "USD",
+    scale,
+    style: detectCurrencyStyle(match[0]),
   };
+}
+
+function findNearbyYear(text, match) {
+  const currentYear = new Date().getFullYear();
+  const matchEnd = match.index + match[0].length;
+  const after = text.slice(matchEnd, matchEnd + 60);
+  const before = text.slice(Math.max(0, match.index - 70), match.index);
+
+  const afterMatch = after.match(
+    /^[^.!?;]{0,45}?\b(?:in|for|during|FY)\s*'?((?:19|20)\d{2})\b/i,
+  );
+  const beforeMatch = before.match(
+    /\b(?:FY\s*)?((?:19|20)\d{2})\b[^.!?;]{0,45}$/i,
+  );
+  const candidates = [];
+
+  if (afterMatch) {
+    candidates.push({
+      year: Number(afterMatch[1]),
+      distance: afterMatch[0].indexOf(afterMatch[1]),
+    });
+  }
+
+  if (beforeMatch) {
+    const yearPosition = beforeMatch.index + beforeMatch[0].indexOf(beforeMatch[1]);
+    candidates.push({
+      year: Number(beforeMatch[1]),
+      distance: before.length - (yearPosition + beforeMatch[1].length),
+    });
+  }
+
+  candidates.sort((first, second) => first.distance - second.distance);
+  const year = candidates[0]?.year;
+
+  return year >= 2001 && year <= currentYear ? year : null;
+}
+
+function getRateDateForYear(year, fallbackDate) {
+  if (!year) return fallbackDate;
+  return year === new Date().getFullYear() ? "" : `${year}-12-31`;
 }
 
 function directionIncludes(currency, direction) {
@@ -106,31 +211,50 @@ async function fetchUsdToNgnRate(selectedDate) {
   };
 }
 
-function convertText(text, usdToNgnRate, direction) {
+function convertText(text, matches, ratesByDate) {
   let conversionCount = 0;
   let firstConversion = null;
+  let cursor = 0;
+  let result = "";
 
-  const result = text.replace(createCurrencyPattern(), (...args) => {
-    const originalText = args[0];
-    const captures = args.slice(0, 5);
-    const { amount, currency } = getMatchDetails(captures);
-
-    if (!directionIncludes(currency, direction)) return originalText;
+  for (const match of matches) {
+    const { amount, currency, style, year, rateDate } = match;
+    const { rate: usdToNgnRate } = ratesByDate.get(rateDate);
 
     const targetCurrency = currency === "NGN" ? "USD" : "NGN";
     const convertedAmount =
       currency === "NGN" ? amount / usdToNgnRate : amount * usdToNgnRate;
-    const formattedAmount = formatCurrency(convertedAmount, targetCurrency);
-
+    const formattedAmount = formatConvertedAmount(
+      convertedAmount,
+      targetCurrency,
+      style,
+      match.scale,
+    );
     conversionCount += 1;
     firstConversion ??= {
       from: `${amount} ${currency}`,
       to: formattedAmount,
       rate: usdToNgnRate,
+      year: year || "fallback date",
     };
 
-    return `${originalText} (${formattedAmount})`;
-  });
+    result += text.slice(cursor, match.index);
+    result += `${match[0]} (${formattedAmount})`;
+    cursor = match.index + match[0].length;
+  }
+
+  result += text.slice(cursor);
+
+  const contextualYears = [...new Set(matches.map((match) => match.year).filter(Boolean))];
+
+  if (contextualYears.length > 0) {
+    const includesCurrentYear = contextualYears.includes(new Date().getFullYear());
+    const note = includesCurrentYear
+      ? "Note: Conversions used year-end rates for completed years and the latest available rate for the current year."
+      : "Note: Conversions used the year-end rates of the respective years in question.";
+
+    result = `${result.trimEnd()}\n\n${note}`;
+  }
 
   return { result, conversionCount, firstConversion };
 }
@@ -161,9 +285,17 @@ async function handleSubmit(event) {
   const text = sourceText.value;
   const direction = directionSelect.value;
   const selectedDate = rateDateInput.value;
-  const matches = [...text.matchAll(createCurrencyPattern())].filter((match) =>
-    directionIncludes(getMatchDetails(match).currency, direction),
-  );
+  const matches = [...text.matchAll(createCurrencyPattern())]
+    .map((match) => ({
+      ...match,
+      ...getMatchDetails(match),
+      year: findNearbyYear(text, match),
+    }))
+    .filter((match) => directionIncludes(match.currency, direction))
+    .map((match) => ({
+      ...match,
+      rateDate: getRateDateForYear(match.year, selectedDate),
+    }));
 
   convertedText.value = "";
   copyButton.disabled = true;
@@ -181,18 +313,35 @@ async function handleSubmit(event) {
 
   try {
     setLoading(true);
-    setStatus("Retrieving the exchange rate…", "loading");
+    const rateDates = [...new Set(matches.map((match) => match.rateDate))];
+    setStatus(
+      `Retrieving ${rateDates.length} exchange ${
+        rateDates.length === 1 ? "rate" : "rates"
+      }…`,
+      "loading",
+    );
 
-    const { rate, date } = await fetchUsdToNgnRate(selectedDate);
+    const rateResponses = await Promise.all(
+      rateDates.map((date) => fetchUsdToNgnRate(date)),
+    );
+    const ratesByDate = new Map(
+      rateDates.map((date, index) => [date, rateResponses[index]]),
+    );
     const { result, conversionCount, firstConversion } = convertText(
       text,
-      rate,
-      direction,
+      matches,
+      ratesByDate,
     );
 
     convertedText.value = result;
     copyButton.disabled = false;
-    referenceDate.textContent = formatDisplayDate(date);
+    referenceDate.textContent = rateDates
+      .map((date) => {
+        const response = ratesByDate.get(date);
+        const year = matches.find((match) => match.rateDate === date)?.year;
+        return `${year ? `${year}: ` : ""}${formatDisplayDate(response.date)}`;
+      })
+      .join("; ");
     setStatus(
       `${conversionCount} ${
         conversionCount === 1 ? "amount" : "amounts"
